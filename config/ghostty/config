@@ -22,11 +22,6 @@ gtk-titlebar = false
 macos-titlebar-proxy-icon = hidden
 macos-titlebar-style = transparent
 
-macos-icon = custom-style
-macos-icon-frame = beige
-macos-icon-ghost-color = efbcd5
-macos-icon-screen-color = 403f4c 
-
 background-opacity = 0.85
 background-blur-radius = 20
 
