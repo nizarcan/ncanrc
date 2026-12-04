@@ -4,7 +4,7 @@ live_config_reload = true
 size = 18.0
 
 [font.normal]
-family = "JetBrainsMono Nerd Font Mono"
+family = "OpenMono Nerd"
 style = "Regular"
 
 [window]
