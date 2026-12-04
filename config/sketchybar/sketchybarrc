@@ -111,5 +111,20 @@ sketchybar --add item media right \
                        scroll_texts=on \
                        script="$PLUGIN_DIR/media.sh"
 
+##### Hide content while the macOS menu bar is revealed #####
+# The auto-hidden native menu bar slides in on top of the bar; this helper
+# slides the items out so the menu bar sits cleanly inside the empty pill.
+# See helpers/menubar_watch.swift. Rebuilt automatically when the source changes.
+HELPER_SRC="$CONFIG_DIR/helpers/menubar_watch.swift"
+HELPER_BIN="$CONFIG_DIR/helpers/bin/menubar_watch"
+if [ ! -x "$HELPER_BIN" ] || [ "$HELPER_SRC" -nt "$HELPER_BIN" ]; then
+  mkdir -p "$(dirname "$HELPER_BIN")"
+  swiftc -O "$HELPER_SRC" -o "$HELPER_BIN"
+fi
+pkill -f "$HELPER_BIN"
+# -a: the sketchybar server is our ancestor (pgrep skips ancestors by default);
+# -o: oldest match, i.e. the server rather than a transient CLI client.
+"$HELPER_BIN" "$(pgrep -axo sketchybar)" >/dev/null 2>&1 &
+
 ##### Force all scripts to run the first time #####
 sketchybar --update
