@@ -73,6 +73,12 @@ if [[ "$PLATFORM" == "macos" ]]; then
         fi
     fi
 
+    # Android SDK and command-line tools
+    if [[ -d "$HOME/Library/Android/sdk" ]]; then
+        export ANDROID_HOME="$HOME/Library/Android/sdk"
+        export PATH="$ANDROID_HOME/platform-tools:$ANDROID_HOME/emulator:$ANDROID_HOME/cmdline-tools/latest/bin:$PATH"
+    fi
+
 elif [[ "$PLATFORM" == "linux" ]]; then
     if [[ -f "/home/linuxbrew/.linuxbrew/bin/brew" ]]; then
         eval "$(/home/linuxbrew/.linuxbrew/bin/brew shellenv)"
