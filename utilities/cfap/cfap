@@ -1,0 +1,449 @@
+#!/bin/zsh
+# cfap — local reverse proxy (nginx) that routes local ports to any upstream,
+# optionally adding Cloudflare Access service-token headers.
+#
+#   config  $CFAP_CONFIG     (default ~/.config/cfap/endpoints.conf)
+#   state   $CFAP_STATE_DIR  (default ~/.local/state/cfap: generated config, logs)
+#   tokens  macOS Keychain, service "<prefix><name>", accounts client-id/client-secret
+#
+# macOS only (launchd + Keychain). Requires nginx (brew install nginx).
+set -euo pipefail
+
+SELF="${0:A}"
+ENDPOINTS="${CFAP_CONFIG:-${XDG_CONFIG_HOME:-$HOME/.config}/cfap/endpoints.conf}"
+STATE="${CFAP_STATE_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}/cfap}"
+RUN="$STATE/run"
+LOGS="$STATE/logs"
+LABEL="${CFAP_LABEL:-local.cfap}"
+PLIST="$HOME/Library/LaunchAgents/$LABEL.plist"
+TARGET="gui/$(id -u)/$LABEL"
+KC_PREFIX="${CFAP_KEYCHAIN_PREFIX:-cf-access-}"
+CA_BUNDLE="${CFAP_CA_BUNDLE:-/etc/ssl/cert.pem}"
+
+die()  { print -u2 "cfap: $*"; exit 1; }
+warn() { print -u2 "cfap: warning: $*"; }
+info() { print "cfap: $*"; }
+
+usage() {
+  cat <<'EOF'
+usage: cfap <command>
+
+endpoints
+  list                              show endpoints and token status
+  add <listen> <upstream> [token] [flags...]
+                                    add an endpoint and apply
+  rm <listen>                       remove an endpoint and apply
+  edit                              open endpoints.conf in $EDITOR, then apply
+
+tokens (Cloudflare Access service tokens, stored in the Keychain)
+  token set <name>                  store/replace a token (prompts), then apply
+  token rm <name>                   delete a token, then apply
+  token list                        tokens referenced by endpoints
+
+service
+  install                           create and load the launchd agent
+  uninstall                         unload and remove the launchd agent
+  apply                             regenerate config and reload nginx
+  status                            agent/nginx state and file locations
+  test                              request every endpoint and explain the result
+  logs                              follow the nginx error log
+  run                               render and run nginx in the foreground (launchd)
+
+endpoint fields
+  listen    <port> (binds 127.0.0.1) or <addr>:<port>
+  upstream  [http[s]://]host[:port][/path]   (scheme defaults to https)
+  token     token name, or "-" for none
+  flags     insecure  (skip upstream TLS verification)
+
+examples
+  cfap token set work
+  cfap add 8443 https://app.example.com work
+  cfap add 9000 http://192.168.1.20:3000 -
+  cfap add 0.0.0.0:9443 https://10.0.0.5:8443/api - insecure
+EOF
+}
+
+# ── helpers ───────────────────────────────────────────────────────────────
+
+find_nginx() {
+  local c
+  for c in "${CFAP_NGINX:-}" "${commands[nginx]:-}" /opt/homebrew/bin/nginx /usr/local/bin/nginx; do
+    [[ -n $c && -x $c ]] && { print -r -- "$c"; return 0; }
+  done
+  die "nginx not found (brew install nginx, or set CFAP_NGINX)"
+}
+
+ensure_config() {
+  [[ -f $ENDPOINTS ]] && return 0
+  mkdir -p "${ENDPOINTS:h}"
+  cat >"$ENDPOINTS" <<'EOF'
+# cfap endpoints — one per line: <listen> <upstream> [token|-] [flags...]
+#   listen    <port> (127.0.0.1) or <addr>:<port>
+#   upstream  [http[s]://]host[:port][/path]   (https if no scheme)
+#   token     Keychain token name (cfap token set <name>), or - for none
+#   flags     insecure = skip upstream TLS verification
+# Run `cfap apply` after editing by hand.
+#
+# listen  upstream                              token  flags
+EOF
+  chmod 600 "$ENDPOINTS"
+}
+
+# Endpoint lines, comments and blanks removed.
+endpoint_lines() {
+  [[ -f $ENDPOINTS ]] || return 0
+  awk '!/^[[:space:]]*(#|$)/' "$ENDPOINTS"
+}
+
+valid_token_name() { [[ $1 =~ '^[A-Za-z0-9][A-Za-z0-9_.-]*$' ]] || die "invalid token name '$1'"; }
+
+# Sets: l_addr l_port
+parse_listen() {
+  if [[ $1 =~ '^[0-9]+$' ]]; then
+    l_addr=127.0.0.1 l_port=$1
+  elif [[ $1 =~ '^([0-9.]+|\[[0-9A-Fa-f:]+\]|localhost):([0-9]+)$' ]]; then
+    l_addr=$match[1] l_port=$match[2]
+  else
+    die "invalid listen '$1' (use <port> or <addr>:<port>)"
+  fi
+  (( l_port >= 1 && l_port <= 65535 )) || die "invalid port in '$1'"
+}
+
+# Sets: u_scheme u_host u_port u_path u_hosthdr
+parse_upstream() {
+  local u=$1
+  [[ $u == *://* ]] || u="https://$u"
+  [[ $u =~ '^(https?)://([A-Za-z0-9.-]+|\[[0-9A-Fa-f:]+\])(:([0-9]+))?(/[^[:space:]";{}$\\]*)?$' ]] \
+    || die "invalid upstream '$1' (use [http[s]://]host[:port][/path])"
+  u_scheme=$match[1] u_host=$match[2] u_port=${match[4]:-} u_path=${match[5]:-}
+  local default_port=443; [[ $u_scheme == http ]] && default_port=80
+  u_hosthdr=$u_host
+  if [[ -n $u_port && $u_port != $default_port ]]; then u_hosthdr="$u_host:$u_port"; fi
+  [[ -n $u_port ]] || u_port=$default_port
+  [[ -z $u_path || $u_path == */ ]] || u_path="$u_path/"
+}
+
+kc_get()    { security find-generic-password -s "$KC_PREFIX$1" -a "$2" -w 2>/dev/null; }
+has_token() { kc_get "$1" client-id >/dev/null && kc_get "$1" client-secret >/dev/null; }
+
+# Header values go inside nginx double quotes, where "$" can't be escaped.
+safe_value() { [[ -n $1 && $1 != *[\"\\\$[:space:][:cntrl:]]* ]]; }
+
+is_loaded()   { launchctl print "$TARGET" >/dev/null 2>&1; }
+running_pid() {
+  local pid
+  pid=$(launchctl print "$TARGET" 2>/dev/null | awk '/^\tpid = / { print $3 }')
+  [[ -n $pid ]] && print -r -- "$pid"
+}
+
+# ── render ────────────────────────────────────────────────────────────────
+
+render() {
+  local nginx; nginx=$(find_nginx)
+  umask 077
+  mkdir -p "$RUN/tokens" "$LOGS"
+  rm -f "$RUN"/tokens/*.conf(N)
+
+  local -A token_ok seen
+  local -a servers fields
+  local line i=0 token flag l_addr l_port u_scheme u_host u_port u_path u_hosthdr id secret
+
+  for line in ${(f)"$(endpoint_lines)"}; do
+    fields=(${=line})
+    (( ${#fields} >= 2 )) || { warn "skipping malformed line: $line"; continue; }
+    parse_listen "$fields[1]"
+    parse_upstream "$fields[2]"
+    token=${fields[3]:--}
+    (( ${+seen[$l_addr:$l_port]} )) && { warn "$l_addr:$l_port listed twice, keeping the first"; continue; }
+    seen[$l_addr:$l_port]=1
+    (( ++i ))
+
+    local -a extra=()
+    if [[ $u_scheme == https ]]; then
+      extra+=("proxy_ssl_name $u_host;")
+    fi
+    for flag in "${(@)fields[4,-1]}"; do
+      case $flag in
+        insecure) extra+=("proxy_ssl_verify off;") ;;
+        *) warn "unknown flag '$flag' on ${fields[1]}, ignored" ;;
+      esac
+    done
+
+    if [[ $token != - ]]; then
+      valid_token_name "$token"
+      if (( ! ${+token_ok[$token]} )); then
+        token_ok[$token]=0
+        if has_token "$token"; then
+          id=$(kc_get "$token" client-id); secret=$(kc_get "$token" client-secret)
+          if safe_value "$id" && safe_value "$secret"; then
+            print -r -- "proxy_set_header CF-Access-Client-Id \"$id\";
+proxy_set_header CF-Access-Client-Secret \"$secret\";" >"$RUN/tokens/$token.conf"
+            token_ok[$token]=1
+          else
+            warn "token '$token' contains characters nginx can't carry; not used"
+          fi
+          unset id secret
+        else
+          warn "token '$token' not in Keychain (cfap token set $token)"
+        fi
+      fi
+      (( token_ok[$token] )) && extra+=("include \"$RUN/tokens/$token.conf\";")
+    fi
+
+    servers+=("
+    upstream u_$i {
+        server $u_host:$u_port;
+        keepalive 8;
+    }
+    server {
+        listen $l_addr:$l_port;
+        location / {
+            proxy_pass $u_scheme://u_$i$u_path;
+            proxy_set_header Host $u_hosthdr;
+            proxy_set_header Upgrade \$http_upgrade;
+            proxy_set_header Connection \$connection_upgrade;
+            ${(pj:\n            :)extra}
+        }
+    }")
+  done
+
+  cat >"$RUN/nginx.conf.new" <<EOF
+# GENERATED by cfap from $ENDPOINTS — do not edit.
+worker_processes 1;
+daemon off;
+pid "$RUN/nginx.pid";
+error_log "$LOGS/error.log" warn;
+
+events { worker_connections 256; }
+
+http {
+    access_log off;
+    client_body_temp_path "$RUN/client_body";
+    proxy_temp_path       "$RUN/proxy";
+    fastcgi_temp_path     "$RUN/fastcgi";
+    uwsgi_temp_path       "$RUN/uwsgi";
+    scgi_temp_path        "$RUN/scgi";
+
+    # Stream everything (SSE, websockets, large uploads).
+    proxy_http_version      1.1;
+    proxy_buffering         off;
+    proxy_request_buffering off;
+    proxy_read_timeout      1h;
+    proxy_send_timeout      1h;
+    client_max_body_size    0;
+
+    proxy_ssl_server_name         on;
+    proxy_ssl_verify              on;
+    proxy_ssl_verify_depth        3;
+    proxy_ssl_trusted_certificate "$CA_BUNDLE";
+    proxy_ssl_session_reuse       on;
+
+    map \$http_upgrade \$connection_upgrade {
+        default upgrade;
+        ''      '';
+    }
+${(F)servers}
+}
+EOF
+  "$nginx" -t -q -p "$STATE" -c "$RUN/nginx.conf.new" \
+    || { rm -f "$RUN/nginx.conf.new"; die "generated config failed nginx -t; running proxy left unchanged"; }
+  mv "$RUN/nginx.conf.new" "$RUN/nginx.conf"
+}
+
+# ── service ───────────────────────────────────────────────────────────────
+
+apply() {
+  render
+  if running_pid >/dev/null; then
+    "$(find_nginx)" -p "$STATE" -c "$RUN/nginx.conf" -s reload
+    info "reloaded"
+  elif is_loaded; then
+    launchctl kickstart "$TARGET"
+    info "started"
+  else
+    info "config rendered; agent not installed (cfap install)"
+  fi
+}
+
+cmd_install() {
+  ensure_config
+  render
+  local nginx; nginx=$(find_nginx)
+  mkdir -p "${PLIST:h}" "$LOGS"
+  cat >"$PLIST" <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key><string>$LABEL</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>/bin/zsh</string>
+        <string>$SELF</string>
+        <string>run</string>
+    </array>
+    <key>EnvironmentVariables</key>
+    <dict>
+        <key>PATH</key><string>/usr/bin:/bin:/usr/sbin:/sbin</string>
+        <key>CFAP_CONFIG</key><string>$ENDPOINTS</string>
+        <key>CFAP_STATE_DIR</key><string>$STATE</string>
+        <key>CFAP_KEYCHAIN_PREFIX</key><string>$KC_PREFIX</string>
+        <key>CFAP_CA_BUNDLE</key><string>$CA_BUNDLE</string>
+        <key>CFAP_NGINX</key><string>$nginx</string>
+        <key>CFAP_LABEL</key><string>$LABEL</string>
+    </dict>
+    <key>RunAtLoad</key><true/>
+    <key>KeepAlive</key><dict><key>SuccessfulExit</key><false/></dict>
+    <key>ThrottleInterval</key><integer>30</integer>
+    <key>ProcessType</key><string>Background</string>
+    <key>StandardOutPath</key><string>$LOGS/launchd.log</string>
+    <key>StandardErrorPath</key><string>$LOGS/launchd.log</string>
+</dict>
+</plist>
+EOF
+  plutil -lint -s "$PLIST" || die "generated plist is invalid"
+  is_loaded && launchctl bootout "$TARGET" 2>/dev/null || true
+  local try
+  for try in 1 2 3 4 5; do
+    launchctl bootstrap "gui/$(id -u)" "$PLIST" 2>/dev/null && { info "installed $LABEL"; return 0; }
+    sleep 0.5
+  done
+  die "launchctl bootstrap failed for $PLIST"
+}
+
+cmd_uninstall() {
+  is_loaded && launchctl bootout "$TARGET" 2>/dev/null || true
+  rm -f "$PLIST"
+  info "uninstalled $LABEL (config, state and Keychain tokens kept)"
+}
+
+cmd_status() {
+  local pid
+  if pid=$(running_pid); then print "agent    running (pid $pid)"
+  elif is_loaded; then print "agent    loaded, not running"
+  else print "agent    not installed"; fi
+  print "config   $ENDPOINTS"
+  print "state    $STATE"
+  print "nginx    $(find_nginx 2>/dev/null || print missing)"
+}
+
+# ── endpoints ─────────────────────────────────────────────────────────────
+
+cmd_list() {
+  local line token state
+  local -a fields
+  printf '%-22s %-42s %-12s %s\n' LISTEN UPSTREAM TOKEN STATUS
+  for line in ${(f)"$(endpoint_lines)"}; do
+    fields=(${=line})
+    token=${fields[3]:--}
+    if [[ $token == - ]]; then state="no token"
+    elif has_token "$token"; then state="ok"
+    else state="token missing (cfap token set $token)"; fi
+    printf '%-22s %-42s %-12s %s%s\n' "$fields[1]" "${fields[2]:-?}" "$token" "$state" \
+      "${${(j: :)fields[4,-1]}:+  [${(j: :)fields[4,-1]}]}"
+  done
+}
+
+listen_exists() { endpoint_lines | awk -v l="$1" '$1 == l { f = 1 } END { exit !f }'; }
+
+cmd_add() {
+  (( $# >= 2 )) || die "usage: cfap add <listen> <upstream> [token|-] [flags...]"
+  local l_addr l_port u_scheme u_host u_port u_path u_hosthdr
+  parse_listen "$1"; parse_upstream "$2"
+  [[ ${3:--} == - ]] || valid_token_name "$3"
+  ensure_config
+  listen_exists "$1" && die "an endpoint already listens on $1"
+  lsof -nP -iTCP:"$l_port" -sTCP:LISTEN >/dev/null 2>&1 && die "port $l_port is already in use"
+  printf '%-7s %-40s %-6s %s\n' "$1" "$2" "${3:--}" "${(j: :)@[4,-1]}" | sed 's/[[:space:]]*$//' >>"$ENDPOINTS"
+  [[ ${3:--} == - ]] || has_token "$3" || warn "token '$3' not stored yet (cfap token set $3)"
+  apply
+}
+
+cmd_rm() {
+  (( $# == 1 )) || die "usage: cfap rm <listen>"
+  listen_exists "$1" || die "no endpoint listens on $1"
+  local tmp="$ENDPOINTS.tmp"
+  awk -v l="$1" '!/^[[:space:]]*#/ && $1 == l { next } { print }' "$ENDPOINTS" >"$tmp"
+  chmod 600 "$tmp"; mv "$tmp" "$ENDPOINTS"
+  apply
+}
+
+cmd_edit() {
+  ensure_config
+  ${=EDITOR:-vi} "$ENDPOINTS"
+  apply
+}
+
+cmd_token() {
+  local sub=${1:-}; (( $# )) && shift
+  case $sub in
+    set)
+      (( $# == 1 )) || die "usage: cfap token set <name>"
+      valid_token_name "$1"
+      print "CF-Access-Client-Id for '$1' (hidden, asked twice):"
+      security add-generic-password -U -s "$KC_PREFIX$1" -a client-id -T /usr/bin/security -w
+      print "CF-Access-Client-Secret for '$1' (hidden, asked twice):"
+      security add-generic-password -U -s "$KC_PREFIX$1" -a client-secret -T /usr/bin/security -w
+      apply ;;
+    rm)
+      (( $# == 1 )) || die "usage: cfap token rm <name>"
+      valid_token_name "$1"
+      security delete-generic-password -s "$KC_PREFIX$1" -a client-id >/dev/null 2>&1 || true
+      security delete-generic-password -s "$KC_PREFIX$1" -a client-secret >/dev/null 2>&1 || true
+      info "removed token '$1'"
+      apply ;;
+    list|ls)
+      local t
+      for t in ${(u)${(f)"$(endpoint_lines | awk '{ print ($3 == "" ? "-" : $3) }')"}}; do
+        [[ $t == - ]] && continue
+        if has_token "$t"; then print "$t  ok"; else print "$t  missing"; fi
+      done ;;
+    *) die "usage: cfap token set|rm|list [name]" ;;
+  esac
+}
+
+cmd_test() {
+  local line out code loc meaning host rc=0 l_addr l_port
+  local -a fields
+  for line in ${(f)"$(endpoint_lines)"}; do
+    fields=(${=line})
+    parse_listen "$fields[1]"
+    host=$l_addr
+    [[ $host == 0.0.0.0 ]] && host=127.0.0.1
+    [[ $host == "[::]" ]] && host="[::1]"
+    out=$(curl -s -o /dev/null -m 10 -w '%{http_code} %{redirect_url}' "http://$host:$l_port/" || true)
+    code=${out%% *} loc=${out#* }
+    case $code in
+      000) meaning="no response (proxy down or upstream unreachable)"; rc=1 ;;
+      30[1278])
+        if [[ $loc == *cloudflareaccess.com* ]]; then meaning="Cloudflare Access login redirect (token missing or rejected)"; rc=1
+        else meaning="ok, upstream redirects"; fi ;;
+      403) meaning="forbidden"; rc=1 ;;
+      5??) meaning="upstream error"; rc=1 ;;
+      *)   meaning="ok, reached upstream" ;;
+    esac
+    printf '%-22s %-42s %s  %s\n' "$fields[1]" "$fields[2]" "$code" "$meaning"
+  done
+  return $rc
+}
+
+# ── main ──────────────────────────────────────────────────────────────────
+
+[[ $OSTYPE == darwin* ]] || die "macOS only (uses launchd and the Keychain)"
+
+case ${1:-} in
+  list|ls)   cmd_list ;;
+  add)       shift; cmd_add "$@" ;;
+  rm)        shift; cmd_rm "$@" ;;
+  edit)      cmd_edit ;;
+  token)     shift; cmd_token "$@" ;;
+  install)   cmd_install ;;
+  uninstall) cmd_uninstall ;;
+  apply)     ensure_config; apply ;;
+  status)    cmd_status ;;
+  test)      cmd_test ;;
+  logs)      mkdir -p "$LOGS"; touch "$LOGS/error.log"; tail -n 50 -f "$LOGS/error.log" ;;
+  run)       ensure_config; render; exec "$(find_nginx)" -p "$STATE" -c "$RUN/nginx.conf" ;;
+  -h|--help|help|"") usage ;;
+  *) usage >&2; exit 1 ;;
+esac

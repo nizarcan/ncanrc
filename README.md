@@ -37,6 +37,7 @@ Use the `run.sh` script to manage your dotfiles and environment setup:
 
 - `scripts/`: Contains management scripts (`backup.sh`, `brew.sh`, `clean.sh`, `sym.sh`, etc.)
 - `utilities/`: Contains utility scripts like `tmux-session.sh` that get linked to system paths
+  - [`cfap`](utilities/cfap/README.md): local reverse proxy that adds Cloudflare Access service-token headers (macOS)
 - `config/`: Holds configuration files for different tools such as `neovim`, `tmux`, and `zsh`
 - `run.sh`: Main script that provides unified interface to all functionality
 

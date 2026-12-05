@@ -41,6 +41,7 @@ APPS=(
 
 UTILS=(
   "tmux-session|tmux-session|utilities/tmux/tmux-session.sh|/usr/local/bin/tmux-session|file|all"
+  "cfap|cfap|utilities/cfap/cfap|$HOME/.local/bin/cfap|file|macos"
 )
 
 # cmd|display|platform  — used by `status` and `brew.sh`
@@ -62,6 +63,7 @@ DEPS=(
   "tree|tree|all"
   "bun|bun|all"
   "starship|starship|all"
+  "nginx|nginx|macos"
 )
 
 # id|display|path  — zsh utility submodules
